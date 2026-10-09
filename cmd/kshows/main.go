@@ -23,8 +23,22 @@ import (
 // version is stamped at build time with -ldflags "-X main.version=…".
 var version = "dev"
 
+const defaultLocalListen = "127.0.0.1:8080"
+
+// defaultListen picks the bind address when --listen is not given. In the
+// cluster the pod must be reachable from its Service, so every interface.
+// Outside it, kshows serves whatever the developer's kubeconfig can see,
+// with no authentication, so it stays on the loopback interface the same
+// way `kubectl proxy` does; --listen=:8080 opts into the network.
+func defaultListen(inCluster bool) string {
+	if inCluster {
+		return ":8080"
+	}
+	return defaultLocalListen
+}
+
 func main() {
-	listen := flag.String("listen", ":8080", "address to serve HTTP on")
+	listen := flag.String("listen", "", "address to serve HTTP on (default :8080 in-cluster, "+defaultLocalListen+" with a kubeconfig or --mock)")
 	kubeconfig := flag.String("kubeconfig", "", "path to kubeconfig (local mode; defaults to standard loading rules)")
 	pollInterval := flag.Duration("poll-interval", 15*time.Second, "how often to refresh usage from the Metrics Server")
 	metricsServer := flag.Bool("metrics-server", true, "read live CPU/RAM usage from the Metrics Server; false never asks for it")
@@ -54,6 +68,7 @@ func main() {
 
 	var source collector.Source
 	var run func(context.Context) error
+	inCluster := false
 
 	if *mock {
 		log.Println("running in mock mode: serving simulated cluster data")
@@ -71,6 +86,11 @@ func main() {
 			KubeletInsecureTLS: *kubeletInsecureTLS,
 		})
 		source, run = c, c.Run
+		inCluster = clients.InCluster
+	}
+	addr := *listen
+	if addr == "" {
+		addr = defaultListen(inCluster)
 	}
 
 	go func() {
@@ -80,9 +100,12 @@ func main() {
 	}()
 
 	srv := &http.Server{
-		Addr:              *listen,
+		Addr:              addr,
 		Handler:           server.New(source, web.Static()).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		// No WriteTimeout: the SSE stream is one long response. Idle
+		// keep-alive connections are reaped so they cannot pile up.
+		IdleTimeout: 2 * time.Minute,
 	}
 	go func() {
 		<-ctx.Done()
@@ -91,7 +114,7 @@ func main() {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("kshows %s serving on %s", version, *listen)
+	log.Printf("kshows %s serving on %s", version, addr)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("http server: %v", err)
 	}
