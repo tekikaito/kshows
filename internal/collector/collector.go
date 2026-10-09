@@ -57,20 +57,26 @@ type Collector struct {
 	kubeletDisk diskRouteFunc
 	proxyDisk   diskRouteFunc
 	// diskRoute is the route auto mode settled on; empty until one answers.
-	// Only the poll goroutine touches it.
+	// Only the disk refresh goroutine touches it, and diskRefreshing keeps
+	// that to one at a time.
 	diskRoute string
+
+	// diskDone is signalled when a background disk refresh has finished, so
+	// Run can publish the new figures without waiting for the next tick.
+	diskDone chan struct{}
 
 	kubeletHTTP    *http.Client
 	kubeletHTTPErr error // why kubeletHTTP is nil
 
-	mu           sync.RWMutex
-	latest       *model.Snapshot
-	subs         map[chan *model.Snapshot]struct{}
-	diskByNode   map[string]model.Disk
-	diskLive     bool
-	diskReason   string
-	diskFailures int
-	lastDisk     time.Time
+	mu             sync.RWMutex
+	latest         *model.Snapshot
+	subs           map[chan *model.Snapshot]struct{}
+	diskByNode     map[string]model.Disk
+	diskLive       bool
+	diskReason     string
+	diskFailures   int
+	diskRefreshing bool      // a fan-out is in flight; never more than one
+	lastDisk       time.Time // when the last fan-out finished
 
 	// Metrics hysteresis state; only the poll goroutine touches these.
 	metricsUp       bool
@@ -125,6 +131,7 @@ func New(clients *kube.Clients, opts Options) *Collector {
 		podLister:      factory.Core().V1().Pods().Lister(),
 		subs:           make(map[chan *model.Snapshot]struct{}),
 		diskByNode:     map[string]model.Disk{},
+		diskDone:       make(chan struct{}, 1),
 		// Start optimistic: a definitive absence or a failure streak flips
 		// these with one transition log, instead of a spurious "restored"
 		// on the first successful poll.
@@ -171,6 +178,11 @@ func (c *Collector) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
+			c.poll(ctx)
+		case <-c.diskDone:
+			// Fresh disk figures: publish them now rather than up to a
+			// poll interval later (on a cold start that is the difference
+			// between a first paint with live disk and one without).
 			c.poll(ctx)
 		}
 	}
@@ -402,30 +414,43 @@ func (c *Collector) noteMetrics(podUsage, nodeUsage map[string]model.Resources, 
 	return c.lastPodUsage, c.lastNodeUsage, c.metricsUp, c.metricsReason
 }
 
-// currentDisk returns cached Summary API results, refreshing them on the
-// slower diskInterval cadence, or on forbiddenRetry after a 403. It never
-// fetches while the signal is disabled.
+// currentDisk returns the cached Summary API results and, when they are
+// older than diskInterval (or forbiddenRetry after a 403), starts one
+// background refresh. It never waits for the fan-out: with N nodes behind a
+// firewall that drops kubelet traffic, the fan-out takes N/8 connect
+// timeouts, and a poll that waited for it would stop publishing snapshots
+// for minutes. It never fetches while the signal is disabled.
 func (c *Collector) currentDisk(ctx context.Context, nodes []*corev1.Node) (map[string]model.Disk, bool, string) {
 	if c.diskMode == NodeDiskOff {
 		return nil, false, model.ReasonDisabled
 	}
-	c.mu.RLock()
+	c.mu.Lock()
 	wait := diskInterval
 	if c.diskReason == model.ReasonForbidden {
 		wait = forbiddenRetry
 	}
-	fresh := time.Since(c.lastDisk) < wait
-	cached, live, reason := c.diskByNode, c.diskLive, c.diskReason
-	c.mu.RUnlock()
-	if fresh {
-		return cached, live, reason
+	start := !c.diskRefreshing && time.Since(c.lastDisk) >= wait
+	if start {
+		c.diskRefreshing = true
 	}
+	cached, live, reason := c.diskByNode, c.diskLive, c.diskReason
+	c.mu.Unlock()
+	if start {
+		go c.refreshDisk(ctx, nodes)
+	}
+	return cached, live, reason
+}
 
+// refreshDisk runs one fan-out and folds the outcome into the disk
+// capability state, then wakes Run. The maps it installs are always fresh
+// ones, never mutated afterwards, so a snapshot being assembled from the
+// previous map is unaffected.
+func (c *Collector) refreshDisk(ctx context.Context, nodes []*corev1.Node) {
 	disk, err := c.diskFetch(ctx, nodes)
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.lastDisk = time.Now()
+	c.diskRefreshing = false
 	switch {
 	case err == nil:
 		metrics.RecordSignal(metrics.SignalDisk, metrics.ResultSuccess)
@@ -466,7 +491,13 @@ func (c *Collector) currentDisk(ctx context.Context, nodes []*corev1.Node) (map[
 			c.diskReason = model.ReasonUnavailable
 		}
 	}
-	return c.diskByNode, c.diskLive, c.diskReason
+	c.mu.Unlock()
+
+	// Non-blocking: a wake-up already pending is enough.
+	select {
+	case c.diskDone <- struct{}{}:
+	default:
+	}
 }
 
 func nodeReady(n *corev1.Node) bool {
