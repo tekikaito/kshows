@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Local mode listens on loopback by default.** Without `--listen`, kshows
+  binds `127.0.0.1:8080` when it runs on a kubeconfig or with `--mock`, and
+  `:8080` only on in-cluster credentials. Before, `./bin/kshows` on a laptop
+  served the cluster's node and pod inventory, unauthenticated, to the whole
+  network. Pass `--listen=:8080` to get the old behaviour. The chart and the
+  `deploy/` manifests already set `--listen=:8080`, so in-cluster installs are
+  unaffected.
+- **Node disk is refreshed in the background.** The kubelet fan-out used to
+  run inside the poll, so on a cluster whose kubelet port is unreachable from
+  pods each refresh stalled snapshot publishing for N/8 × 10s (permanently
+  from about 48 nodes up). Polls now keep publishing from the cached disk
+  figures and the refresh wakes the loop when it lands.
+- The informer caches drop `managedFields` and annotations from pods and
+  nodes, which lowers memory on kubectl-managed clusters.
+
+### Security
+
+- Every response carries a `Content-Security-Policy` (same-origin script
+  only, no inline, no eval), `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`. `/api/*` is
+  `Cache-Control: no-store`, and `/api/v1/snapshot` says
+  `Vary: Accept-Encoding`.
+- Built with Go 1.26.9 (standard-library fixes in crypto/tls, crypto/x509,
+  net/http and encoding/asn1 since 1.26.5) and golang.org/x/net v0.60.0.
+
 ## [0.5.0] - 2027-01-01
 
 ### Changed
