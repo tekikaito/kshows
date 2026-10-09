@@ -121,6 +121,19 @@ const forbiddenRetry = 10 * time.Minute
 
 func New(clients *kube.Clients, opts Options) *Collector {
 	factory := informers.NewSharedInformerFactory(clients.Core, 10*time.Minute)
+	// The caches hold every pod and node in the cluster for the life of the
+	// process; the memory limit in the chart is sized for that. managedFields
+	// and annotations are routinely the largest part of a pod object and
+	// nothing here reads either, so drop them before they are stored.
+	for _, inf := range []cache.SharedIndexInformer{
+		factory.Core().V1().Nodes().Informer(),
+		factory.Core().V1().Pods().Informer(),
+	} {
+		if err := inf.SetTransform(stripUnusedMetadata); err != nil {
+			// Only fails once the informer has started, which it has not.
+			panic(err)
+		}
+	}
 	c := &Collector{
 		clients:        clients,
 		pollInterval:   opts.PollInterval,
@@ -498,6 +511,24 @@ func (c *Collector) refreshDisk(ctx context.Context, nodes []*corev1.Node) {
 	case c.diskDone <- struct{}{}:
 	default:
 	}
+}
+
+// stripUnusedMetadata is the informer transform: it clears the fields no
+// snapshot is built from, so they never take up cache memory. It mutates the
+// object in place, which the informer permits before the object is stored.
+func stripUnusedMetadata(obj any) (any, error) {
+	if ts, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = ts.Obj
+	}
+	switch o := obj.(type) {
+	case *corev1.Pod:
+		o.ManagedFields = nil
+		o.Annotations = nil
+	case *corev1.Node:
+		o.ManagedFields = nil
+		o.Annotations = nil
+	}
+	return obj, nil
 }
 
 func nodeReady(n *corev1.Node) bool {
