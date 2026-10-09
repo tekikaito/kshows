@@ -884,3 +884,43 @@ func TestRunPublishesWhenDiskArrives(t *testing.T) {
 		t.Errorf("Run returned %v", err)
 	}
 }
+
+// --- informer cache transform ----------------------------------------------------
+
+func TestInformerCacheDropsUnusedMetadata(t *testing.T) {
+	node := testNode("n1", true, map[string]string{"node-role.kubernetes.io/worker": ""}, allocList("4", "16Gi", "50Gi", "110"))
+	node.Annotations = map[string]string{"big": "payload"}
+	node.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "kubelet"}}
+	pod := testPod("default", "p1", "uid-1", "n1", corev1.PodRunning, rl("500m", "512Mi"))
+	pod.Annotations = map[string]string{"kubectl.kubernetes.io/last-applied-configuration": "{...}"}
+	pod.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "kubectl"}}
+	c, _ := newTestCollector(t, []runtime.Object{node, pod}, nil)
+
+	n, err := c.nodeLister.Get("n1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.ManagedFields != nil || n.Annotations != nil {
+		t.Errorf("cached node keeps managedFields=%v annotations=%v", n.ManagedFields, n.Annotations)
+	}
+	if _, ok := n.Labels["node-role.kubernetes.io/worker"]; !ok {
+		t.Error("cached node lost its labels; roles are read from them")
+	}
+	p, err := c.podLister.Pods("default").Get("p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.ManagedFields != nil || p.Annotations != nil {
+		t.Errorf("cached pod keeps managedFields=%v annotations=%v", p.ManagedFields, p.Annotations)
+	}
+	if p.Spec.NodeName != "n1" || p.Spec.Containers[0].Resources.Requests.Cpu().MilliValue() != 500 {
+		t.Error("cached pod lost spec fields the snapshot is built from")
+	}
+
+	// The snapshot itself is unaffected.
+	pollSettled(t, c)
+	snap := c.Latest()
+	if len(snap.Nodes) != 1 || len(snap.Nodes[0].Pods) != 1 || snap.Nodes[0].Roles[0] != "worker" {
+		t.Errorf("snapshot = %+v, want one worker node with one pod", snap.Nodes)
+	}
+}
