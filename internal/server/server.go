@@ -66,7 +66,32 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.Handle("GET /metrics", metrics.Handler())
 	mux.Handle("GET /", http.FileServerFS(s.static))
-	return mux
+	return secureHeaders(mux)
+}
+
+// csp is the Content-Security-Policy for everything kshows serves. The UI is
+// one same-origin module script plus a stylesheet; it needs inline *style*
+// attributes (tile colours and bar widths) but never inline script. Cluster
+// names are escaped before they reach innerHTML, and this policy is the
+// second line: a missed escape in a future change cannot run script.
+const csp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
+// secureHeaders adds defence-in-depth response headers to every response.
+// API responses are also marked uncacheable: a proxy that replayed a stale
+// snapshot would show a cluster that no longer exists.
+func secureHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", csp)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			h.Set("Cache-Control", "no-store")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -81,6 +106,8 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	// The encoding depends on the request, so a shared cache must key on it.
+	w.Header().Add("Vary", "Accept-Encoding")
 	// gzip only this endpoint: the SSE stream must flush partial writes,
 	// which a gzip writer would buffer and break.
 	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
@@ -128,7 +155,6 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
 	ch, cancel := s.source.Subscribe()
