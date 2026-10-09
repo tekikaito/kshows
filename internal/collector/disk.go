@@ -62,7 +62,7 @@ type diskRouteFunc func(ctx context.Context, node *corev1.Node) (model.Disk, err
 
 // fetchDisk reads node disk over the configured route. In auto mode it keeps
 // using the route that last worked and probes again, kubelet first, when there
-// is none. Only called from the poll goroutine.
+// is none. Only called from the disk refresh goroutine, one run at a time.
 func (c *Collector) fetchDisk(ctx context.Context, nodes []*corev1.Node) (map[string]model.Disk, error) {
 	switch c.diskMode {
 	case NodeDiskKubelet:

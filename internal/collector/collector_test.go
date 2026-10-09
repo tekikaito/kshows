@@ -4,6 +4,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,6 +118,9 @@ func newTestCollector(t *testing.T, coreObjs, metricsObjs []runtime.Object) (*Co
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	// A disk refresh the last poll started must not outlive the test: it
+	// would log through t.Logf after the test has returned.
+	t.Cleanup(func() { waitDisk(t, c) })
 	c.factory.Start(ctx.Done())
 	for typ, ok := range c.factory.WaitForCacheSync(ctx.Done()) {
 		if !ok {
@@ -132,6 +136,34 @@ func forceDiskRefresh(c *Collector) {
 	c.mu.Lock()
 	c.lastDisk = time.Time{}
 	c.mu.Unlock()
+}
+
+// waitDisk blocks until no disk refresh is in flight.
+func waitDisk(t *testing.T, c *Collector) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c.mu.RLock()
+		busy := c.diskRefreshing
+		c.mu.RUnlock()
+		if !busy {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("disk refresh did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// pollSettled polls, lets the disk refresh that poll may have started run to
+// completion, and polls again so the snapshot reflects its outcome. The
+// second poll never starts another refresh: the first one just finished.
+func pollSettled(t *testing.T, c *Collector) {
+	t.Helper()
+	c.poll(context.Background())
+	waitDisk(t, c)
+	c.poll(context.Background())
 }
 
 // --- snapshot assembly -------------------------------------------------------
@@ -167,7 +199,7 @@ func TestPollSnapshotAssembly(t *testing.T) {
 		return map[string]model.Disk{"node-a": liveDisk}, nil
 	}
 
-	c.poll(context.Background())
+	pollSettled(t, c)
 	snap := c.Latest()
 	if snap == nil {
 		t.Fatal("Latest() returned nil after poll")
@@ -474,7 +506,7 @@ func TestDiskCapability(t *testing.T) {
 			}
 			injected = step.err
 			before := fetchCalls
-			c.poll(context.Background())
+			pollSettled(t, c)
 			if fetched := fetchCalls > before; fetched != step.wantFetch {
 				t.Errorf("fetch ran = %v, want %v", fetched, step.wantFetch)
 			}
@@ -637,7 +669,7 @@ func TestDiskForbiddenBacksOff(t *testing.T) {
 			}
 			injected = step.err
 			before := fetchCalls
-			c.poll(context.Background())
+			pollSettled(t, c)
 			if fetched := fetchCalls > before; fetched != step.wantFetch {
 				t.Errorf("fetch ran = %v, want %v", fetched, step.wantFetch)
 			}
@@ -730,5 +762,125 @@ func TestDisabledSignalsAreNeverRequested(t *testing.T) {
 	}
 	if d := snap.Nodes[0].Disk; d.Live || d.CapacityBytes != 50<<30 {
 		t.Errorf("node disk = %+v, want the capacity-only fallback", d)
+	}
+}
+
+// --- disk refresh runs in the background --------------------------------------
+
+func TestDiskRefreshDoesNotBlockPolling(t *testing.T) {
+	coreObjs := []runtime.Object{
+		testNode("n1", true, nil, allocList("4", "16Gi", "50Gi", "110")),
+	}
+	c, _ := newTestCollector(t, coreObjs, nil)
+	liveDisk := model.Disk{CapacityBytes: 100, UsedBytes: 40, AvailableBytes: 60, Live: true}
+
+	// A fan-out that hangs, the way N unreachable kubelets do for N/8
+	// connect timeouts.
+	release := make(chan struct{})
+	started := make(chan struct{}, 8)
+	var fetches atomic.Int32
+	c.diskFetch = func(ctx context.Context, nodes []*corev1.Node) (map[string]model.Disk, error) {
+		fetches.Add(1)
+		started <- struct{}{}
+		<-release
+		return map[string]model.Disk{"n1": liveDisk}, nil
+	}
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	forceDiskRefresh(c)
+	polled := make(chan struct{})
+	go func() {
+		c.poll(context.Background())
+		close(polled)
+	}()
+	select {
+	case <-polled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("poll waited for the disk fan-out; snapshots must keep flowing while kubelets time out")
+	}
+	snap := c.Latest()
+	if snap == nil {
+		t.Fatal("no snapshot published while the fan-out is in flight")
+	}
+	if d := snap.Nodes[0].Disk; d.Live {
+		t.Errorf("node disk = %+v while the fan-out is in flight, want the capacity-only fallback", d)
+	}
+	if !snap.Capabilities.Disk {
+		t.Error("an in-flight first refresh must not read as a lost capability")
+	}
+
+	// Polls during the fan-out neither block nor start a second one.
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the fan-out never started")
+	}
+	forceDiskRefresh(c)
+	c.poll(context.Background())
+	if n := fetches.Load(); n != 1 {
+		t.Fatalf("%d fan-outs in flight, want 1", n)
+	}
+
+	close(release)
+	waitDisk(t, c)
+	c.poll(context.Background())
+	if d := c.Latest().Nodes[0].Disk; d != liveDisk {
+		t.Errorf("node disk = %+v after the fan-out finished, want %+v", d, liveDisk)
+	}
+}
+
+func TestRunPublishesWhenDiskArrives(t *testing.T) {
+	coreObjs := []runtime.Object{
+		testNode("n1", true, nil, allocList("4", "16Gi", "50Gi", "110")),
+	}
+	// A poll interval far longer than the test: the only way a second
+	// snapshot can appear is the disk refresh waking the loop.
+	core := corefake.NewSimpleClientset(coreObjs...)
+	c := New(&kube.Clients{Core: core, Metrics: metricsfake.NewSimpleClientset()},
+		Options{PollInterval: time.Hour, NodeDisk: NodeDiskAuto})
+	c.logf = t.Logf
+	liveDisk := model.Disk{CapacityBytes: 100, UsedBytes: 40, AvailableBytes: 60, Live: true}
+	release := make(chan struct{})
+	c.diskFetch = func(ctx context.Context, nodes []*corev1.Node) (map[string]model.Disk, error) {
+		<-release
+		return map[string]model.Disk{"n1": liveDisk}, nil
+	}
+
+	ch, cancelSub := c.Subscribe()
+	defer cancelSub()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runErr := make(chan error, 1)
+	go func() { runErr <- c.Run(ctx) }()
+
+	// The first snapshot comes from the initial poll, without live disk.
+	select {
+	case snap := <-ch:
+		if snap.Nodes[0].Disk.Live {
+			t.Error("first snapshot already has live disk; the fan-out should still be blocked")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run published no initial snapshot")
+	}
+
+	close(release)
+	select {
+	case snap := <-ch:
+		if d := snap.Nodes[0].Disk; d != liveDisk {
+			t.Errorf("woken snapshot disk = %+v, want %+v", d, liveDisk)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not publish after the disk refresh finished")
+	}
+
+	cancel()
+	if err := <-runErr; err != nil {
+		t.Errorf("Run returned %v", err)
 	}
 }
