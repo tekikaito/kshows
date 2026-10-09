@@ -107,6 +107,9 @@ go build -o bin/kshows ./cmd/kshows
 ./bin/kshows            # uses ~/.kube/config — credential source is the only difference
 ```
 
+Local mode binds `127.0.0.1:8080` — there is no authentication, so it stays
+off the network unless you pass `--listen=:8080`.
+
 **No cluster handy?**
 
 ```sh
