@@ -70,12 +70,12 @@ func (s *Server) Handler() http.Handler {
 }
 
 // csp is the Content-Security-Policy for everything kshows serves. The UI is
-// one same-origin module script plus a stylesheet; it needs inline *style*
+// one same-origin module script plus a stylesheet and its fonts; it needs inline *style*
 // attributes (tile colours and bar widths) but never inline script. Cluster
 // names are escaped before they reach innerHTML, and this policy is the
 // second line: a missed escape in a future change cannot run script.
 const csp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-	"img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+	"img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
 // secureHeaders adds defence-in-depth response headers to every response.
 // API responses are also marked uncacheable: a proxy that replayed a stale
