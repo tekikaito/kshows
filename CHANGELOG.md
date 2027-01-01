@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-01
+
 ### Changed
 
 - **Redesigned web UI.** A pod's block is still sized by its request, but usage
@@ -142,7 +144,8 @@ First release. Live, read-only, point-in-time capacity visualization.
 - **Deployment manifests** with a strictly read-only ClusterRole, a hardened
   non-root pod spec, and a distroless multi-arch container image.
 
-[Unreleased]: https://github.com/tekikaito/kshows/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/tekikaito/kshows/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/tekikaito/kshows/releases/tag/v0.5.0
 [0.4.0]: https://github.com/tekikaito/kshows/releases/tag/v0.4.0
 [0.3.0]: https://github.com/tekikaito/kshows/releases/tag/v0.3.0
 [0.2.0]: https://github.com/tekikaito/kshows/releases/tag/v0.2.0
