@@ -1,10 +1,10 @@
 # The builder always runs on the native platform and cross-compiles to the
 # target — Go needs no emulation, and the final stage only copies a static
 # binary, so multi-arch builds stay fast.
-# Pinned rather than floating on golang:1.25 so builds are reproducible and
+# Pinned rather than floating on golang:1 so builds are reproducible and
 # the toolchain never drifts below the version go.mod requires. Dependabot
 # bumps this.
-FROM --platform=$BUILDPLATFORM golang:1.26.9 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5 AS build
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=dev
