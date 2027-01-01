@@ -71,7 +71,7 @@ func TestSecurityHeadersOnEveryResponse(t *testing.T) {
 				}
 			}
 			csp := resp.Header.Get("Content-Security-Policy")
-			for _, directive := range []string{"default-src 'none'", "script-src 'self'", "frame-ancestors 'none'"} {
+			for _, directive := range []string{"default-src 'none'", "script-src 'self'", "font-src 'self'", "frame-ancestors 'none'"} {
 				if !strings.Contains(csp, directive) {
 					t.Errorf("CSP %q lacks %q", csp, directive)
 				}
