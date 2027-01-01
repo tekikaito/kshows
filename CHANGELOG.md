@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Redesigned web UI.** A pod's block is still sized by its request, but usage
+  is now a level that fills the block from the bottom, so pods can be compared
+  at a glance. Pods over their request carry a marker with the percentage, and
+  pods without a request get a dashed outline instead of looking full. Nodes
+  are drawn in proportion to their capacity, and a cluster with one node uses
+  the full width with its pod table right below.
+- The cluster totals for CPU, memory and disk now also switch the resource.
+- Opening a node is a page of its own: the browser's back button works, and the
+  address always matches what is on screen. Existing links keep working.
+
+### Added
+
+- **Two worklists beside the nodes:** pods over their request, and the largest
+  idle reservations.
+- **Light and dark theme.** kshows follows the system setting; the button in the
+  header or `?theme=light|dark` overrides it.
+- Selecting a pod shows its numbers, and selecting a namespace keeps it
+  highlighted.
+
 ## [0.4.0] - 2026-10-04
 
 ### Added

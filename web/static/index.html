@@ -3,60 +3,51 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>kshows — cluster capacity</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='0' y='0' width='9' height='16' rx='2' fill='%233987e5'/%3E%3Crect x='10' y='0' width='6' height='9' rx='2' fill='%23d95926'/%3E%3Crect x='10' y='10' width='6' height='6' rx='2' fill='%23199e70'/%3E%3C/svg%3E">
+<title>kshows</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='9' height='16' rx='1' fill='%237FA8D9'/%3E%3Crect y='5' width='9' height='11' rx='1' fill='%23326396'/%3E%3Crect x='10' width='6' height='9' rx='1' fill='%23E08A6D'/%3E%3Crect x='10' y='10' width='6' height='6' rx='1' fill='%236DBBA6'/%3E%3C/svg%3E">
+<link rel="preload" href="/fonts/barlow-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 
-<header class="topbar">
-  <div class="wordmark">
-    <span class="glyph" aria-hidden="true">▚</span>
-    <span class="name">kshows</span>
-    <span class="tag">cluster capacity</span>
+<header class="top">
+  <h1>kshows</h1>
+  <span class="cluster" id="cluster"></span>
+  <span class="status" id="status" role="status"></span>
+  <div class="seg" id="metrics" role="group" aria-label="Size pods by">
+    <button data-metric="actual">Usage</button>
+    <button data-metric="requests">Requests</button>
+    <button data-metric="limits">Limits</button>
   </div>
-  <div class="controls">
-    <div class="seg" role="group" aria-label="Dimension">
-      <button data-dim="cpu" aria-pressed="true">CPU</button>
-      <button data-dim="mem" aria-pressed="false">RAM</button>
-      <button data-dim="disk" aria-pressed="false">DISK</button>
-    </div>
-    <div class="seg" role="group" aria-label="Metric">
-      <button data-metric="requests" aria-pressed="false">REQUESTS</button>
-      <button data-metric="limits" aria-pressed="false">LIMITS</button>
-      <button data-metric="actual" aria-pressed="true">ACTUAL</button>
-    </div>
-  </div>
-  <div class="spacer"></div>
-  <div class="status" id="status">
-    <span class="dot" aria-hidden="true"></span>
-    <span id="clock">—</span>
-  </div>
+  <button class="plain" id="theme"></button>
 </header>
 
-<div class="banners" id="banners"></div>
+<div id="banners"></div>
+<p class="splash" id="splash">Waiting for the first snapshot from the cluster.</p>
 
-<div class="splash" id="splash">waiting for first snapshot…</div>
+<div id="app" hidden>
+  <div class="gauges" id="gauges" role="group" aria-label="Resource"></div>
 
-<main>
-  <section class="summary" id="summary" aria-label="Cluster totals"></section>
-  <nav class="legend" id="legend" aria-label="Namespace legend"></nav>
-  <section class="grid" id="grid" aria-label="Nodes"></section>
-</main>
+  <div class="key" id="key">
+    <div class="spaces" id="spaces" role="group" aria-label="Highlight a namespace"></div>
+    <p class="how" id="how"></p>
+  </div>
 
-<div class="tooltip" id="tooltip" role="tooltip"></div>
-
-<div class="overlay" id="overlay" hidden>
-  <div class="panel" role="dialog" aria-modal="true" aria-label="Node detail">
-    <div class="panel-head">
-      <span class="nname"></span>
-      <span class="meta"></span>
-      <button class="close">ESC · close</button>
-    </div>
-    <div class="panel-viz"></div>
-    <div class="panel-table"></div>
+  <div class="columns">
+    <main id="main">
+      <section class="nodes" id="nodes" aria-label="Nodes"></section>
+      <section class="detail" id="detail" aria-label="Node" hidden>
+        <div class="detail-head" id="detail-head"></div>
+        <div id="detail-viz"></div>
+        <div class="tablebox" id="detail-table"></div>
+      </section>
+    </main>
+    <aside id="lists"></aside>
   </div>
 </div>
+
+<div class="tip" id="tip" role="tooltip" hidden></div>
+<div class="podbar" id="podbar" role="status" hidden></div>
 
 <script type="module" src="/app.js"></script>
 </body>

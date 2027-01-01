@@ -1,717 +1,520 @@
-// kshows UI. Layout math lives in treemap.js; this file owns state, the SVG
-// renderer, and interactions. Tiles are keyed by pod UID so SSE updates
-// animate blocks instead of repainting them.
+// kshows UI: state, page chrome and interaction. The numbers come from
+// view.js, the packed blocks from pack.js, the layout math from treemap.js.
 
-import { squarify, splitFree } from "./treemap.js";
-import { fmtCPU, fmtBytes, fmtValue, fmtPct, fmtClock } from "./format.js";
+import { Pack } from "./pack.js";
+import {
+  NamespaceSlots, NS_SLOTS, allocOf, idleReservations, nodeSpans,
+  overRequest, podValue, resourceKey, totals, useRatio,
+} from "./view.js";
+import { fmtBytes, fmtClock, fmtPct, fmtValue } from "./format.js";
 
-const SVG = "http://www.w3.org/2000/svg";
+const $ = (id) => document.getElementById(id);
+const DIMS = ["cpu", "mem", "disk"];
+const METRICS = ["actual", "requests", "limits"];
+const THEMES = ["auto", "light", "dark"];
+const DIM_NAMES = { cpu: "CPU", mem: "Memory", disk: "Disk" };
+const LIST_ROWS = 7;
+const TABLE_ROWS = 12;
+const STALE_MS = 45000;
 
-const NS_COLORS = [
-  "var(--ns-1)", "var(--ns-2)", "var(--ns-3)", "var(--ns-4)",
-  "var(--ns-5)", "var(--ns-6)", "var(--ns-7)", "var(--ns-8)",
-];
-const OTHER = "var(--ns-other)";
-const MAX_TILES = 40; // beyond this, small pods fold into one "+N more" tile
+// ---------- state ----------
+// URL params (shareable links) win over the remembered choice:
+// ?dim=cpu|mem|disk &metric=actual|requests|limits &node=<name> &theme=light|dark
 
-// View state: URL params (shareable links) win over the sticky localStorage
-// choice. ?dim=cpu|mem|disk &metric=requests|limits|actual &node=<name>
-const params = new URLSearchParams(location.search);
 const pick = (value, allowed, fallback) => (allowed.includes(value) ? value : fallback);
+
+const store = {
+  get(key) { try { return localStorage.getItem(`kshows.${key}`); } catch { return null; } },
+  set(key, v) { try { localStorage.setItem(`kshows.${key}`, v); } catch { /* private mode */ } },
+};
+
+const fromURL = () => new URLSearchParams(location.search);
+const initial = fromURL();
 
 const state = {
   snapshot: null,
-  dimension: pick(params.get("dim") || localStorage.getItem("kshows.dimension"),
-    ["cpu", "mem", "disk"], "cpu"),
-  metric: pick(params.get("metric") || localStorage.getItem("kshows.metric"),
-    ["requests", "limits", "actual"], "actual"),
-  drill: params.get("node") || null,
   lastEventAt: 0,
+  dim: pick(initial.get("dim") || store.get("dimension"), DIMS, "cpu"),
+  metric: pick(initial.get("metric") || store.get("metric"), METRICS, "actual"),
+  theme: pick(initial.get("theme") || store.get("theme"), THEMES, "auto"),
+  node: initial.get("node"),
+  pod: null,       // uid of the selected pod
+  ns: null,        // namespace pinned by click
+  nsHover: null,   // namespace under the pointer
+  allSpaces: false,
+  allPods: false,
 };
 
-const nsSlots = new Map(); // namespace -> slot index, first-seen, session-stable
-const podIndex = new Map(); // "node￿uid" -> pod (for tooltips)
-const cards = new Map();    // node name -> { card, svg, els }
-let renderedMode = "";      // `${dimension}|${metric}` — mode switch = full rebuild
-let hatchSeq = 0;
+const slots = new NamespaceSlots();
+const pods = new Map();  // uid -> { pod, node }
+const cards = new Map(); // node name -> { root, head, viz, pack }
+let detailPack = null;
 
-const $ = (sel) => document.querySelector(sel);
+function syncURL(push = false) {
+  const q = fromURL();
+  q.set("dim", state.dim);
+  q.set("metric", state.metric);
+  if (state.node) q.set("node", state.node); else q.delete("node");
+  const url = `${location.pathname}?${q}`;
+  if (push) history.pushState(null, "", url); else history.replaceState(null, "", url);
+}
 
-// Cluster-supplied strings (pod/node/namespace names, role labels) are
-// interpolated into innerHTML sinks — escape them, even though today's
-// DNS-1123 validation makes them tame.
+// ---------- rendering helpers ----------
+
+// Cluster-supplied strings reach innerHTML, so they are always escaped, even
+// though today's DNS-1123 validation makes them tame.
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
 
-function nsColor(ns) {
-  if (ns === "__more") return OTHER;
-  if (!nsSlots.has(ns)) nsSlots.set(ns, nsSlots.size);
-  const slot = nsSlots.get(ns);
-  return slot < NS_COLORS.length ? NS_COLORS[slot] : OTHER;
+// Replaces content only when it changed, and keeps keyboard focus on the
+// same control (matched by data-key) across the swap.
+const painted = new WeakMap();
+function paint(el, html) {
+  if (painted.get(el) === html) return;
+  const key = el.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  el.innerHTML = html;
+  painted.set(el, html);
+  if (key) [...el.querySelectorAll("[data-key]")].find((e) => e.dataset.key === key)?.focus();
 }
 
-// ---------- value accessors ----------
+const bar = (used, reserved = 0, tone = "") =>
+  `<span class="bar ${tone}"><i class="res" style="width:${share(reserved)}"></i><i class="use" style="width:${share(used)}"></i></span>`;
+const share = (f) => `${(Math.min(1, Math.max(0, f || 0)) * 100).toFixed(1)}%`;
+const swatch = (ns) => `<i class="sw" data-color="${slots.colorOf(ns)}"></i>`;
 
-const dimKey = (dim) => (dim === "cpu" ? "cpuMillis" : "memBytes");
+const hasDisk = (snap) => snap.capabilities.disk || snap.nodes.some((n) => n.disk.capacityBytes > 0);
+const spotlight = () => state.nsHover ?? state.ns;
 
-function podValue(pod, dim, metric) {
-  const k = dimKey(dim);
-  if (metric === "requests") return pod.requests[k];
-  if (metric === "limits") return pod.limits[k];
-  return Math.max(pod.requests[k], pod.hasUsage ? pod.usage[k] : 0);
-}
-
-function nodeAlloc(node, dim) {
-  return dim === "cpu" ? node.allocatable.cpuMillis : node.allocatable.memBytes;
-}
-
-// ---------- data plumbing ----------
-
-async function bootstrap() {
-  try {
-    const res = await fetch("/api/v1/snapshot");
-    if (res.ok) apply(await res.json());
-  } catch { /* stream will retry */ }
-  const es = new EventSource("/api/v1/stream");
-  es.addEventListener("snapshot", (e) => apply(JSON.parse(e.data)));
-  es.onerror = () => updateStatus();
-  // Staleness fallback: if the stream goes quiet, poll once in a while.
-  setInterval(async () => {
-    updateStatus();
-    if (Date.now() - state.lastEventAt > 45000) {
-      try {
-        const res = await fetch("/api/v1/snapshot");
-        if (res.ok) apply(await res.json());
-      } catch { /* keep waiting */ }
-    }
-  }, 10000);
-}
-
-function apply(snapshot) {
-  state.snapshot = snapshot;
-  state.lastEventAt = Date.now();
-
-  // Seed namespace colors ordered by total requested CPU, so the biggest
-  // tenants get the leading palette slots. First-seen order is kept forever
-  // after that — color follows the namespace, not its current rank.
-  const totals = new Map();
-  for (const n of snapshot.nodes)
-    for (const p of n.pods)
-      totals.set(p.namespace, (totals.get(p.namespace) || 0) + p.requests.cpuMillis);
-  [...totals.entries()].sort((a, b) => b[1] - a[1]).forEach(([ns]) => nsColor(ns));
-
-  podIndex.clear();
-  for (const n of snapshot.nodes)
-    for (const p of n.pods) podIndex.set(n.name + "￿" + p.uid, { pod: p, node: n });
-
-  render();
-}
-
-function updateStatus() {
-  const el = $("#status");
-  const stale = Date.now() - state.lastEventAt > 45000;
-  el.classList.toggle("stale", stale);
-  if (state.snapshot) $("#clock").textContent = fmtClock(state.snapshot.generatedAt);
-}
-
-// ---------- top-level render ----------
+// ---------- render ----------
 
 function render() {
   const snap = state.snapshot;
   if (!snap) return;
-  $("#splash").hidden = true;
-
   const caps = snap.capabilities;
 
-  // If actual usage is unavailable, fall back to the requests view.
+  // Fall back rather than show an empty view the cluster can't fill.
   if (!caps.metrics && state.metric === "actual") state.metric = "requests";
-  if (!caps.disk && state.dimension === "disk" && !snap.nodes.some((n) => n.disk.capacityBytes > 0))
-    state.dimension = "cpu";
+  if (!hasDisk(snap) && state.dim === "disk") state.dim = "cpu";
 
-  renderControls(caps);
-  renderBanners(caps);
-  renderSummary(snap);
-  renderLegend(snap);
-  renderGrid(snap);
-  if (state.drill) {
-    $("#overlay").hidden = false;
-    renderDrill();
-  }
-  updateStatus();
+  const only = snap.nodes.length === 1 ? snap.nodes[0] : null;
+  const node = only ?? snap.nodes.find((n) => n.name === state.node) ?? null;
+  const disk = state.dim === "disk";
+
+  $("splash").hidden = true;
+  $("app").hidden = false;
+  renderChrome(snap, only);
+  renderGauges(snap);
+  $("key").hidden = disk;
+  if (!disk) renderSpaces(snap);
+
+  $("nodes").hidden = !!node;
+  $("detail").hidden = !node;
+  // Lists first: whether they show decides how wide the nodes can be.
+  renderLists(node ? [node] : snap.nodes, !!node, disk || !caps.metrics);
+  if (node) renderDetail(node, !only); else renderNodes(snap.nodes);
+  renderPodBar();
 }
 
-function renderControls(caps) {
-  for (const btn of document.querySelectorAll("[data-dim]")) {
-    btn.setAttribute("aria-pressed", btn.dataset.dim === state.dimension);
-    if (btn.dataset.dim === "disk") {
-      const dead = !caps.disk && !state.snapshot.nodes.some((n) => n.disk.capacityBytes > 0);
-      btn.disabled = dead;
-      btn.title = dead ? "No disk signal available on this cluster" : "";
-    }
+function renderChrome(snap, only) {
+  const count = snap.nodes.reduce((s, n) => s + n.pods.length, 0);
+  const ready = snap.nodes.filter((n) => n.ready).length;
+  const all = snap.nodes.length;
+  $("cluster").textContent = only
+    ? `${only.name}, ${count} pods`
+    : `${ready === all ? `${all} nodes ready` : `${ready} of ${all} nodes ready`}, ${count} pods`;
+
+  const caps = snap.capabilities;
+  $("metrics").hidden = state.dim === "disk";
+  for (const b of $("metrics").children) {
+    b.setAttribute("aria-pressed", b.dataset.metric === state.metric);
+    const off = b.dataset.metric === "actual" && !caps.metrics;
+    b.disabled = off;
+    b.title = !off ? "" : caps.metricsReason === "disabled" ? "Live usage is switched off" : "Live usage is not available";
   }
-  for (const btn of document.querySelectorAll("[data-metric]")) {
-    btn.setAttribute("aria-pressed", btn.dataset.metric === state.metric);
-    const inDisk = state.dimension === "disk";
-    if (btn.dataset.metric === "actual") {
-      btn.disabled = inDisk || !caps.metrics;
-      btn.title = !caps.metrics ? (caps.metricsReason === "disabled" ? "Live usage is switched off" : "Metrics Server not detected") : "";
-    } else {
-      btn.disabled = inDisk;
-    }
-    if (inDisk) btn.title = "Disk is node-level in v1 — no per-pod metric";
-  }
+  renderTheme();
+  renderBanners(caps);
+  renderStatus();
+}
+
+function renderTheme() {
+  const root = document.documentElement;
+  if (state.theme === "auto") delete root.dataset.theme; else root.dataset.theme = state.theme;
+  $("theme").textContent = { auto: "Theme: auto", light: "Theme: light", dark: "Theme: dark" }[state.theme];
+}
+
+function renderStatus() {
+  if (!state.snapshot) return;
+  const stale = Date.now() - state.lastEventAt > STALE_MS;
+  const text = `${stale ? "Reconnecting, last update" : "Updated"} ${fmtClock(state.snapshot.generatedAt)}`;
+  $("status").classList.toggle("stale", stale);
+  if ($("status").textContent !== text) $("status").textContent = text;
 }
 
 // Keyed by capabilities.*Reason. A signal the operator switched off is a
 // choice, not a fault, so it reads as a plain statement rather than a problem.
 const METRICS_BANNERS = {
-  disabled: "<strong>Live CPU/RAM usage is switched off.</strong> Showing reserved capacity (requests/limits) only.",
-  forbidden: "<strong>No permission to read the Metrics Server.</strong> Showing reserved capacity (requests/limits) only — grant get/list on metrics.k8s.io for actual usage.",
-  unavailable: "<strong>Metrics Server not responding.</strong> Showing reserved capacity (requests/limits) until it answers again.",
+  disabled: "<strong>Live CPU and memory usage is switched off.</strong> Showing requests and limits only.",
+  forbidden: "<strong>No permission to read the Metrics Server.</strong> Showing requests and limits only. Grant get and list on metrics.k8s.io to see usage.",
+  unavailable: "<strong>The Metrics Server is not responding.</strong> Showing requests and limits until it answers again.",
 };
-const METRICS_BANNER_DEFAULT = "<strong>Metrics Server not detected.</strong> Showing reserved capacity (requests/limits) only — actual usage is unavailable on this cluster.";
+const METRICS_BANNER_DEFAULT = "<strong>No Metrics Server found.</strong> Showing requests and limits only. Install it to see usage.";
 const DISK_BANNERS = {
   disabled: "<strong>Live disk usage is switched off.</strong> Disk shows capacity only.",
-  forbidden: "<strong>No permission for live disk stats.</strong> The kubelet Summary API needs get on nodes/stats — disk shows capacity only.",
+  forbidden: "<strong>No permission to read disk usage.</strong> Disk shows capacity only. Grant get on nodes/stats to see usage.",
 };
-const DISK_BANNER_DEFAULT = "<strong>Live disk stats unavailable.</strong> The kubelet Summary API could not be reached — disk shows capacity only.";
+const DISK_BANNER_DEFAULT = "<strong>Disk usage could not be read from the kubelet.</strong> Disk shows capacity only.";
 
 function renderBanners(caps) {
-  const banners = [];
-  if (!caps.metrics) banners.push(METRICS_BANNERS[caps.metricsReason] ?? METRICS_BANNER_DEFAULT);
-  if (!caps.disk) banners.push(DISK_BANNERS[caps.diskReason] ?? DISK_BANNER_DEFAULT);
-  $("#banners").innerHTML = banners.map((b) => `<div class="banner">${b}</div>`).join("");
+  const out = [];
+  if (!caps.metrics) out.push(METRICS_BANNERS[caps.metricsReason] ?? METRICS_BANNER_DEFAULT);
+  if (!caps.disk) out.push(DISK_BANNERS[caps.diskReason] ?? DISK_BANNER_DEFAULT);
+  paint($("banners"), out.map((b) => `<p class="banner">${b}</p>`).join(""));
 }
 
-function renderSummary(snap) {
-  let cpuA = 0, cpuR = 0, cpuU = 0, memA = 0, memR = 0, memU = 0;
-  let dskA = 0, dskU = 0, pods = 0, ready = 0, anyUsage = false, anyDisk = false;
-  for (const n of snap.nodes) {
-    cpuA += n.allocatable.cpuMillis; memA += n.allocatable.memBytes;
-    dskA += n.disk.capacityBytes;
-    if (n.disk.live) { dskU += n.disk.usedBytes; anyDisk = true; }
-    if (n.ready) ready++;
-    if (n.hasUsage) { cpuU += n.usage.cpuMillis; memU += n.usage.memBytes; anyUsage = true; }
-    pods += n.pods.length;
-    for (const p of n.pods) { cpuR += p.requests.cpuMillis; memR += p.requests.memBytes; }
-  }
-  const tile = (k, v, sub, frac) => `
-    <div class="stat">
-      <div class="k">${k}</div>
-      <div class="v">${v}</div>
-      ${frac != null ? `<div class="bar"><i style="width:${Math.min(100, frac * 100).toFixed(1)}%"></i></div>` : ""}
-      <div class="sub">${sub}</div>
-    </div>`;
-  const usedSub = (u, r, a, fmt) => anyUsage
-    ? `used ${fmt(u)} · reserved ${fmt(r)}`
-    : `reserved ${fmt(r)} of ${fmt(a)}`;
-  $("#summary").innerHTML =
-    tile("Nodes", `${snap.nodes.length} <small>${ready} ready</small>`, "&nbsp;", null) +
-    tile("Pods", `${pods}`, "&nbsp;", null) +
-    tile("CPU", anyUsage ? fmtPct(cpuU / cpuA) : fmtPct(cpuR / cpuA), usedSub(cpuU, cpuR, cpuA, fmtCPU), (anyUsage ? cpuU : cpuR) / cpuA) +
-    tile("Memory", anyUsage ? fmtPct(memU / memA) : fmtPct(memR / memA), usedSub(memU, memR, memA, fmtBytes), (anyUsage ? memU : memR) / memA) +
-    tile("Disk", anyDisk ? fmtPct(dskU / dskA) : "—", anyDisk ? `used ${fmtBytes(dskU)} of ${fmtBytes(dskA)}` : `capacity ${fmtBytes(dskA)} · usage unavailable`, anyDisk ? dskU / dskA : 0);
+function renderGauges(snap) {
+  paint($("gauges"), DIMS.map((dim) => {
+    const t = totals(snap.nodes, dim);
+    const unit = dim === "cpu" ? "cpu" : "mem";
+    const live = t.used != null;
+    const res = t.reserved == null ? null : t.reserved / t.capacity;
+    const dead = dim === "disk" && !hasDisk(snap);
+    const head = live ? fmtPct(t.used / t.liveCapacity) : res != null ? fmtPct(res) : "–";
+    const note = live
+      ? `${fmtValue(unit, t.used)} used of ${fmtValue(unit, t.liveCapacity)}`
+      : res != null ? `${fmtValue(unit, t.reserved)} reserved of ${fmtValue(unit, t.capacity)}`
+        : dead ? "No disk data from this cluster" : `${fmtBytes(t.capacity)} in total, usage unknown`;
+    const side = res == null ? "" : live ? `${fmtPct(res)} reserved` : "reserved";
+    return `<button class="gauge" data-key="dim-${dim}" data-dim="${dim}" aria-pressed="${state.dim === dim}"${dead ? " disabled" : ""}>
+      <span class="gauge-top"><span class="gauge-name">${DIM_NAMES[dim]}</span><strong>${head}</strong><span class="gauge-side">${side}</span></span>
+      ${bar(live ? t.used / t.liveCapacity : 0, res ?? 0)}
+      <span class="gauge-note">${note}</span>
+    </button>`;
+  }).join(""));
 }
 
-function renderLegend(snap) {
-  const seen = new Map();
-  for (const n of snap.nodes)
-    for (const p of n.pods) seen.set(p.namespace, (seen.get(p.namespace) || 0) + 1);
-  const named = [...seen.keys()].filter((ns) => nsSlots.get(ns) < NS_COLORS.length)
-    .sort((a, b) => nsSlots.get(a) - nsSlots.get(b));
-  const overflow = [...seen.keys()].filter((ns) => nsSlots.get(ns) >= NS_COLORS.length);
-  let html = `<span class="cap">Namespaces</span>`;
-  for (const ns of named)
-    html += `<button class="chip" data-ns="${esc(ns)}"><span class="sw" style="background:${nsColor(ns)}"></span>${esc(ns)}</button>`;
-  if (overflow.length)
-    html += `<button class="chip" data-ns="__other"><span class="sw" style="background:${OTHER}"></span>other (${overflow.length})</button>`;
-  $("#legend").innerHTML = html;
+const HOW = {
+  actual: 'Size is the request, the level is what is used. <strong class="alarm">Marked</strong> pods use more than they requested, dashed ones requested nothing.',
+  requests: "Size is what each pod requested.",
+  limits: "Size is each pod's limit. Pods without a limit are not drawn.",
+};
+
+function renderSpaces(snap) {
+  const present = new Set();
+  for (const n of snap.nodes) for (const p of n.pods) present.add(p.namespace);
+  if (state.ns && !present.has(state.ns)) state.ns = null;
+  const names = slots.ordered(present);
+  const extra = names.length - NS_SLOTS;
+  const shown = state.allSpaces || extra <= 1 ? names
+    : names.filter((ns, i) => i < NS_SLOTS || ns === state.ns);
+  let html = shown.map((ns) =>
+    `<button class="space" data-key="ns-${esc(ns)}" data-ns="${esc(ns)}" aria-pressed="${state.ns === ns}">${swatch(ns)}${esc(ns)}</button>`).join("");
+  if (extra > 1)
+    html += `<button class="space more" data-key="ns-more" data-act="spaces">${state.allSpaces ? "Show fewer" : `${extra} more`}</button>`;
+  paint($("spaces"), html);
+  paint($("how"), HOW[state.metric]);
 }
 
-// ---------- node grid ----------
+const packOptions = (maxTiles) => ({
+  dim: state.dim, metric: state.metric, maxTiles,
+  colorOf: (ns) => slots.colorOf(ns),
+  spotlight: spotlight(), selected: state.pod,
+});
 
-function renderGrid(snap) {
-  const grid = $("#grid");
-  const mode = `${state.dimension}|${state.metric}`;
-  if (mode !== renderedMode) {
-    grid.innerHTML = "";
-    cards.clear();
-    renderedMode = mode;
-  }
+/** Share figures for a node's header in the current view. */
+function nodeFigures(node) {
+  const k = resourceKey(state.dim), alloc = allocOf(node, state.dim);
+  const packed = node.pods.reduce((s, p) => s + podValue(p, state.dim, state.metric), 0);
+  const reserved = node.pods.reduce((s, p) => s + p.requests[k], 0) / alloc;
+  const usage = state.metric === "actual" && node.hasUsage;
+  return {
+    alloc: fmtValue(state.dim, alloc),
+    main: usage ? [fmtPct(node.usage[k] / alloc), "used"]
+      : state.metric === "limits" ? [fmtPct(packed / alloc), "in limits"]
+        : [fmtPct(reserved), "reserved"],
+    side: usage || state.metric === "limits" ? `${fmtPct(reserved)} reserved` : "",
+    over: packed / alloc > 1.001 ? `${(packed / alloc).toFixed(1)}× overcommitted` : "",
+  };
+}
 
-  const liveNames = new Set(snap.nodes.map((n) => n.name));
-  for (const [name, entry] of cards)
-    if (!liveNames.has(name)) { entry.card.remove(); cards.delete(name); }
+const nodeFlags = (node) => [
+  node.ready ? "" : '<span class="alarm">Not ready</span>',
+  ...(node.roles || []).map((r) => `<span>${esc(r)}</span>`),
+].filter(Boolean).join(", ");
 
-  for (const node of snap.nodes) {
-    let entry = cards.get(node.name);
-    if (!entry) {
-      entry = buildCard(node);
-      cards.set(node.name, entry);
-      grid.appendChild(entry.card);
+function renderNodes(nodes) {
+  const grid = $("nodes");
+  const disk = state.dim === "disk";
+  const live = new Set(nodes.map((n) => n.name));
+  for (const [name, c] of cards) if (!live.has(name)) { c.root.remove(); cards.delete(name); }
+
+  const spans = disk ? null : nodeSpans(nodes, state.dim, grid.clientWidth);
+  grid.classList.toggle("disks", disk);
+  for (const [i, node] of nodes.entries()) {
+    let c = cards.get(node.name);
+    if (!c) {
+      const root = document.createElement("article");
+      root.className = "node";
+      const head = root.appendChild(document.createElement("div"));
+      const viz = root.appendChild(document.createElement("div"));
+      c = { root, head, viz, pack: null };
+      cards.set(node.name, c);
     }
-    updateCard(entry, node);
+    if (grid.children[i] !== c.root) grid.insertBefore(c.root, grid.children[i] ?? null);
+    c.root.style.gridColumn = disk ? "" : `span ${spans[i]}`;
+  }
+  // Second pass, so every card is measured after all spans are set.
+  for (const node of nodes) {
+    const c = cards.get(node.name);
+    const link = `<button class="node-name" data-key="node-${esc(node.name)}" data-node-open="${esc(node.name)}" title="${esc(node.name)}">${esc(node.name)}</button>`;
+    const flags = nodeFlags(node);
+    c.head.className = "node-head";
+    if (disk) {
+      paint(c.head, `<div>${link}<small>${flags || "&nbsp;"}</small></div>`);
+      if (c.pack) { c.viz.remove(); c.viz = c.root.appendChild(document.createElement("div")); c.pack = null; }
+      c.viz.className = "";
+      paint(c.viz, diskHTML(node));
+      continue;
+    }
+    const f = nodeFigures(node);
+    paint(c.head,
+      `<div>${link}<small>${[f.alloc, flags].filter(Boolean).join(", ")}</small></div>` +
+      `<div class="node-figs"><span><strong>${f.main[0]}</strong> ${f.main[1]}</span><small>${f.over ? `<b class="alarm">${f.over}</b>` : f.side}</small></div>`);
+    if (!c.pack) { c.viz.replaceChildren(); painted.delete(c.viz); c.pack = new Pack(c.viz); }
+    c.pack.update(node, packOptions(40));
   }
 }
 
-function buildCard(node) {
-  const card = document.createElement("button");
-  card.className = "card";
-  card.setAttribute("aria-label", `Node ${node.name} — open detail view`);
-  card.addEventListener("click", () => openDrill(node.name));
-
-  const head = document.createElement("div");
-  head.className = "card-head";
-  card.appendChild(head);
-
-  const svg = document.createElementNS(SVG, "svg");
-  svg.setAttribute("height", "190");
-  card.appendChild(svg);
-
-  const foot = document.createElement("div");
-  foot.className = "card-foot";
-  card.appendChild(foot);
-
-  return { card, svg, head, foot };
+function diskHTML(node) {
+  const { capacityBytes: cap, usedBytes: used, live } = node.disk;
+  if (!(cap > 0)) return `<p class="disk-note">No disk data for this node</p>`;
+  if (!live) return `<div class="disk">${bar(0)}<p class="disk-note"><span>${fmtBytes(cap)} in total, usage unknown</span></p></div>`;
+  const f = used / cap;
+  const tone = f >= 0.9 ? "crit" : f >= 0.75 ? "warn" : "";
+  const note = f >= 0.9 ? "Critically low space" : f >= 0.75 ? "Filling up" : "";
+  return `<div class="disk">${bar(f, 0, tone)}<p class="disk-note"><span><strong>${fmtPct(f)}</strong> ${fmtBytes(used)} of ${fmtBytes(cap)} used</span><b>${note}</b></p></div>`;
 }
 
-function updateCard(entry, node) {
-  const { head, foot, svg } = entry;
-  const dim = state.dimension;
+function renderDetail(node, canGoBack) {
+  const disk = state.dim === "disk";
+  const back = canGoBack ? `<button class="plain" data-key="back" data-act="back">All nodes</button>` : "";
+  let facts = [];
+  if (!disk) {
+    const f = nodeFigures(node);
+    facts = [`<strong>${f.main[0]}</strong> of ${f.alloc} ${f.main[1]}`, f.side];
+    if (f.over) facts.push(`<b class="alarm">${f.over}</b>`);
+  }
+  facts.push(`${node.pods.length} pods`, nodeFlags(node));
+  paint($("detail-head"), `${back}<h2>${esc(node.name)}</h2><p>${facts.filter(Boolean).join(", ")}</p>`);
 
-  let headHTML = `<span class="nname">${esc(node.name)}</span>`;
-  for (const r of node.roles || []) headHTML += `<span class="role">${esc(r)}</span>`;
-  if (!node.ready) headHTML += `<span class="notready">✕ NotReady</span>`;
-
-  if (dim === "disk") {
-    // The bar carries the number; the header stays quiet.
-    head.innerHTML = headHTML;
-    foot.innerHTML = "";
-    renderDiskSVG(svg, node, svgWidth(svg), 190);
+  const viz = $("detail-viz");
+  if (disk) {
+    detailPack = null;
+    viz.className = "";
+    paint(viz, diskHTML(node));
+    paint($("detail-table"), "");
     return;
   }
-
-  const alloc = nodeAlloc(node, dim);
-  const sumVal = node.pods.reduce((s, p) => s + podValue(p, dim, state.metric), 0);
-  const over = alloc > 0 ? sumVal / alloc : 0;
-  const k = dimKey(dim);
-  const usedSum = node.pods.reduce((s, p) => s + (p.hasUsage ? p.usage[k] : 0), 0);
-
-  if (state.metric === "actual" && node.hasUsage) {
-    headHTML += `<span class="pct">${fmtPct((node.usage[k] || usedSum) / alloc)}<small> used · ${fmtPct(node.pods.reduce((s, p) => s + p.requests[k], 0) / alloc)} res</small></span>`;
-  } else {
-    headHTML += `<span class="pct">${fmtPct(sumVal / alloc)}<small> ${state.metric === "limits" ? "limit" : "reserved"}</small></span>`;
+  if (!detailPack || viz.dataset.node !== node.name) {
+    viz.replaceChildren();
+    painted.delete(viz);
+    viz.dataset.node = node.name;
+    viz.className = "tall";
+    detailPack = new Pack(viz);
   }
-  if (over > 1.001) headHTML += `<span class="over">over ×${over.toFixed(1)}</span>`;
-  head.innerHTML = headHTML;
-
-  const noReq = state.metric !== "actual"
-    ? node.pods.filter((p) => podValue(p, dim, state.metric) <= 0).length : 0;
-  foot.innerHTML = `<span>${node.pods.length} pods</span>` +
-    `<span>alloc ${fmtValue(dim, alloc)}</span>` +
-    (noReq ? `<span>${noReq} without ${state.metric}</span>` : "");
-
-  renderTreemapSVG(svg, node, svgWidth(svg), 190);
+  detailPack.update(node, packOptions(120));
+  paint($("detail-table"), tableHTML(node));
 }
 
-function svgWidth(svg) {
-  const w = svg.clientWidth || svg.parentElement?.clientWidth || 320;
-  return Math.max(240, w);
-}
-
-// ---------- treemap rendering (SVG renderer) ----------
-
-function ensureHatch(svg) {
-  if (svg._hatch) return svg._hatch;
-  const id = `hatch-${hatchSeq++}`;
-  const defs = document.createElementNS(SVG, "defs");
-  defs.innerHTML =
-    `<pattern id="${id}" patternUnits="userSpaceOnUse" width="7" height="7" patternTransform="rotate(45)">` +
-    `<rect width="7" height="7" fill="#161c28"/>` +
-    `<line x1="0" y1="0" x2="0" y2="7" stroke="#232c3d" stroke-width="1.6"/>` +
-    `</pattern>`;
-  svg.appendChild(defs);
-  svg._hatch = id;
-  return id;
-}
-
-function renderTreemapSVG(svg, node, W, H, rich = false) {
-  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  svg.setAttribute("width", W);
-  svg.setAttribute("height", H);
-  const hatch = ensureHatch(svg);
-  if (!svg._tiles) svg._tiles = new Map();
-
-  const dim = state.dimension, metric = state.metric;
-  const alloc = nodeAlloc(node, dim);
-
-  // Fold the long tail so tiles stay clickable (PRD §9.6).
-  let items = node.pods
-    .map((p) => ({ value: podValue(p, dim, metric), pod: p }))
-    .filter((it) => it.value > 0)
-    .sort((a, b) => b.value - a.value);
-  const maxTiles = rich ? 120 : MAX_TILES;
-  if (items.length > maxTiles) {
-    const rest = items.slice(maxTiles - 1);
-    items = items.slice(0, maxTiles - 1);
-    items.push({
-      value: rest.reduce((s, it) => s + it.value, 0),
-      pod: { uid: "__more", name: `+${rest.length} more pods`, namespace: "__more" },
-      more: rest.length,
-    });
-  }
-
-  const sum = items.reduce((s, it) => s + it.value, 0);
-  const total = Math.max(alloc, sum);
-  const freeFrac = total > 0 ? (total - sum) / total : 1;
-  const { packed, free } = splitFree(0, 0, W, H, freeFrac);
-
-  const wanted = new Set();
-
-  if (packed && sum > 0) {
-    const rects = squarify(items, packed.x, packed.y, packed.w, packed.h);
-    for (const r of rects) {
-      const uid = r.item.pod.uid;
-      wanted.add(uid);
-      let g = svg._tiles.get(uid);
-      if (!g) {
-        g = buildTile(svg, r.item.pod, node.name);
-        svg._tiles.set(uid, g);
-      }
-      placeTile(g, r, dim, metric, rich);
-    }
-  }
-
-  // Free / unallocated block — hatched, so "empty" never looks like data.
-  wanted.add("__free");
-  let fg = svg._tiles.get("__free");
-  if (!fg) {
-    fg = document.createElementNS(SVG, "g");
-    fg.classList.add("freeblock");
-    const rect = document.createElementNS(SVG, "rect");
-    rect.setAttribute("fill", `url(#${hatch})`);
-    const label = document.createElementNS(SVG, "text");
-    fg.append(rect, label);
-    svg.appendChild(fg);
-    svg._tiles.set("__free", fg);
-  }
-  if (free) {
-    fg.style.opacity = 1;
-    fg.style.transform = `translate(${free.x + 1}px, ${free.y + 1}px)`;
-    const rect = fg.querySelector("rect");
-    rect.style.width = `${Math.max(0, free.w - 2)}px`;
-    rect.style.height = `${Math.max(0, free.h - 2)}px`;
-    const label = fg.querySelector("text");
-    if (free.w > 74 && free.h > 26) {
-      label.textContent = `FREE ${fmtPct(freeFrac)}`;
-      label.setAttribute("x", (free.w - 2) / 2);
-      label.setAttribute("y", (free.h - 2) / 2 + 4);
-      label.setAttribute("text-anchor", "middle");
-    } else label.textContent = "";
-  } else {
-    fg.style.opacity = 0;
-  }
-
-  for (const [uid, g] of svg._tiles)
-    if (!wanted.has(uid)) { g.remove(); svg._tiles.delete(uid); }
-}
-
-function buildTile(svg, pod, nodeName) {
-  const g = document.createElementNS(SVG, "g");
-  g.classList.add("tile");
-  g.dataset.uid = pod.uid;
-  g.dataset.node = nodeName;
-  g.dataset.ns = pod.namespace;
-  const slack = document.createElementNS(SVG, "rect");
-  slack.classList.add("slack");
-  const fill = document.createElementNS(SVG, "rect");
-  fill.classList.add("fill");
-  const rsv = document.createElementNS(SVG, "rect");
-  rsv.classList.add("rsv");
-  const lbl = document.createElementNS(SVG, "text");
-  lbl.classList.add("lbl");
-  const val = document.createElementNS(SVG, "text");
-  val.classList.add("val");
-  g.append(slack, fill, rsv, lbl, val);
-  svg.appendChild(g);
-  return g;
-}
-
-function placeTile(g, r, dim, metric, rich) {
-  const pod = r.item.pod;
-  const color = nsColor(pod.namespace);
-  const pad = 1; // 2px visual gap between neighbours (1px each side)
-  const x = r.x + pad, y = r.y + pad;
-  const w = Math.max(0, r.w - pad * 2), h = Math.max(0, r.h - pad * 2);
-
-  g.style.transform = `translate(${x}px, ${y}px)`;
-
-  const [slack, fill, rsv] = [g.children[0], g.children[1], g.children[2]];
-  const setRect = (el, rx, ry, rw, rh) => {
-    el.style.x = `${rx}px`; el.style.y = `${ry}px`;
-    el.style.width = `${Math.max(0, rw)}px`; el.style.height = `${Math.max(0, rh)}px`;
-  };
-
-  slack.setAttribute("fill", color);
-  fill.setAttribute("fill", color);
-  rsv.setAttribute("stroke", color);
-
-  const k = dimKey(dim);
-  let showValue = null;
-  g.classList.remove("overreq");
-
-  if (metric !== "actual" || pod.uid === "__more") {
-    // Solid tile: the whole block is the chosen metric.
-    setRect(slack, 0, 0, 0, 0);
-    setRect(fill, 0, 0, w, h);
-    setRect(rsv, 0, 0, 0, 0);
-    rsv.style.display = "none";
-    showValue = r.item.value;
-  } else {
-    // Dual encoding — the signature view. Tile area = max(request, usage);
-    // dashed outline = the reservation; solid inner block = actual usage,
-    // anchored bottom-left so tiles read as "filling up".
-    rsv.style.display = "";
-    const req = pod.requests?.[k] ?? 0;
-    const usage = pod.hasUsage ? pod.usage[k] : 0;
-    const tileVal = Math.max(req, usage, 1);
-    const uf = Math.sqrt(usage / tileVal);
-    const uw = w * uf, uh = h * uf;
-    setRect(slack, 0, 0, w, h);
-    setRect(fill, 0, h - uh, uw, uh);
-    if (usage > req && req > 0) {
-      const rf = Math.sqrt(req / tileVal);
-      setRect(rsv, 0.6, h - h * rf + 0.6, w * rf - 1.2, h * rf - 1.2);
-      g.classList.add("overreq");
-    } else {
-      setRect(rsv, 0.6, 0.6, w - 1.2, h - 1.2);
-    }
-    showValue = usage;
-  }
-
-  const [lbl, val] = [g.children[3], g.children[4]];
-  const minW = rich ? 54 : 62, minH = rich ? 22 : 26;
-  if (w > minW && h > minH) {
-    lbl.textContent = truncate(pod.name, w / 6.2);
-    lbl.setAttribute("x", 5);
-    lbl.setAttribute("y", 14);
-  } else lbl.textContent = "";
-  if (w > minW && h > minH + 16 && showValue != null) {
-    val.textContent = fmtValue(dim, showValue);
-    val.setAttribute("x", 5);
-    val.setAttribute("y", 27);
-  } else val.textContent = "";
-}
-
-function truncate(s, chars) {
-  return s.length > chars ? s.slice(0, Math.max(1, chars - 1)) + "…" : s;
-}
-
-// ---------- disk rendering ----------
-
-function renderDiskSVG(svg, node, W, H) {
-  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  svg.setAttribute("width", W);
-  svg.setAttribute("height", H);
-  svg.replaceChildren();
-  svg._tiles = null;
-  svg._hatch = null;
-  const hatch = ensureHatch(svg);
-
-  const g = document.createElementNS(SVG, "g");
-  g.classList.add("diskbar");
-  svg.appendChild(g);
-
-  const { capacityBytes: cap, usedBytes: used, live } = node.disk;
-  const frac = live && cap > 0 ? used / cap : 0;
-  if (frac >= 0.9) g.classList.add("crit");
-  else if (frac >= 0.75) g.classList.add("warn");
-
-  const barY = H * 0.46, barH = 30, barX = 10, barW = W - 20;
-  const mk = (name, attrs, text) => {
-    const el = document.createElementNS(SVG, name);
-    for (const [a, v] of Object.entries(attrs)) el.setAttribute(a, v);
-    if (text != null) el.textContent = text;
-    g.appendChild(el);
-    return el;
-  };
-
-  mk("text", { class: "bigpct", x: barX, y: 36 }, live && cap > 0 ? fmtPct(frac) : "—");
-  if (frac >= 0.9) mk("text", { class: "alerttxt", x: barX + 78, y: 36 }, "⚠ critically low space");
-  else if (frac >= 0.75) mk("text", { class: "alerttxt", x: barX + 78, y: 36 }, "⚠ filling up");
-
-  mk("rect", { class: "track", x: barX, y: barY, width: barW, height: barH, rx: 6 });
-  mk("rect", { x: barX, y: barY, width: barW, height: barH, rx: 6, fill: `url(#${hatch})`, opacity: 0.5 });
-  if (live && cap > 0)
-    mk("rect", { class: "used disk-fill", x: barX, y: barY, width: Math.max(2, barW * Math.min(1, frac)), height: barH, rx: 6 });
-
-  if (live && cap > 0) {
-    mk("text", { class: "detail", x: barX, y: barY + barH + 24 },
-      `${fmtBytes(used)} used of ${fmtBytes(cap)} · ${fmtBytes(node.disk.availableBytes)} free`);
-  } else if (cap > 0) {
-    mk("text", { class: "detail", x: barX, y: barY + barH + 24 }, `capacity ${fmtBytes(cap)}`);
-    // Terse on purpose: the banner above carries the full explanation, and a
-    // longer string clips at the card edge.
-    mk("text", { class: "note", x: barX, y: barY + barH + 42 },
-      state.snapshot.capabilities.diskReason === "disabled" ? "live usage switched off" : "live usage unavailable");
-  } else {
-    mk("text", { class: "note", x: barX, y: barY + barH + 24 }, "no disk signal for this node");
-  }
-}
-
-// ---------- tooltip ----------
-
-const tooltip = () => $("#tooltip");
-
-document.addEventListener("mousemove", (e) => {
-  const tile = e.target.closest?.(".tile");
-  const tip = tooltip();
-  if (!tile) { tip.classList.remove("show"); return; }
-  const key = tile.dataset.node + "￿" + tile.dataset.uid;
-  const hit = podIndex.get(key);
-  if (tile.dataset.uid === "__more") {
-    tip.innerHTML = `<div class="t-name">smaller pods</div><div class="t-ns">folded to keep tiles readable — open the node for the full list</div>`;
-  } else if (hit) {
-    tip.innerHTML = tooltipHTML(hit.pod);
-  } else return;
-  tip.classList.add("show");
-  const pad = 14;
-  let x = e.clientX + pad, y = e.clientY + pad;
-  const r = tip.getBoundingClientRect();
-  if (x + r.width > innerWidth - 8) x = e.clientX - r.width - pad;
-  if (y + r.height > innerHeight - 8) y = e.clientY - r.height - pad;
-  tip.style.left = `${x}px`;
-  tip.style.top = `${y}px`;
-});
-
-function tooltipHTML(pod) {
-  const dim = state.dimension === "mem" ? "mem" : "cpu";
-  const k = dimKey(dim);
-  const rows = [
-    ["request", fmtValue(dim, pod.requests[k])],
-    ["limit", pod.limits[k] > 0 ? fmtValue(dim, pod.limits[k]) : "none"],
-  ];
-  if (pod.hasUsage) {
-    rows.push(["actual", fmtValue(dim, pod.usage[k])]);
-    if (pod.requests[k] > 0)
-      rows.push(["of request", fmtPct(pod.usage[k] / pod.requests[k])]);
-  }
-  return `<div class="t-name">${esc(pod.name)}</div>` +
-    `<div class="t-ns"><span class="sw" style="background:${nsColor(pod.namespace)}"></span>${esc(pod.namespace)}</div>` +
-    `<table>${rows.map(([a, b]) => `<tr><td>${a}</td><td>${b}</td></tr>`).join("")}</table>`;
-}
-
-// Legend hover → spotlight one namespace across every node.
-document.addEventListener("mouseover", (e) => {
-  const chip = e.target.closest?.(".chip");
-  if (!chip) return;
-  const ns = chip.dataset.ns;
-  for (const t of document.querySelectorAll(".tile")) {
-    const mine = ns === "__other"
-      ? nsSlots.get(t.dataset.ns) >= NS_COLORS.length
-      : t.dataset.ns === ns;
-    t.classList.toggle("dimmed", !mine);
-  }
-});
-document.addEventListener("mouseout", (e) => {
-  if (!e.target.closest?.(".chip")) return;
-  for (const t of document.querySelectorAll(".tile")) t.classList.remove("dimmed");
-});
-
-// ---------- drill-in ----------
-
-function openDrill(nodeName) {
-  state.drill = nodeName;
-  $("#overlay").hidden = false;
-  renderDrill();
-  $("#overlay .close")?.focus();
-}
-
-function closeDrill() {
-  const name = state.drill;
-  state.drill = null;
-  $("#overlay").hidden = true;
-  cards.get(name)?.card.focus();
-}
-
-function renderDrill() {
-  const node = state.snapshot?.nodes.find((n) => n.name === state.drill);
-  if (!node) { closeDrill(); return; }
-  const panel = $("#overlay .panel");
-
-  const dim = state.dimension;
-  const meta = dim === "disk"
-    ? `${node.pods.length} pods`
-    : `${node.pods.length} pods · allocatable ${fmtValue(dim, nodeAlloc(node, dim))}`;
-  panel.querySelector(".panel-head .nname").textContent = node.name;
-  panel.querySelector(".panel-head .meta").textContent = meta;
-
-  const holder = panel.querySelector(".panel-viz");
-  let svg = holder.querySelector("svg");
-  if (!svg || svg.dataset.mode !== renderedMode) {
-    holder.replaceChildren();
-    svg = document.createElementNS(SVG, "svg");
-    svg.dataset.mode = renderedMode;
-    holder.appendChild(svg);
-  }
-  const W = Math.max(400, holder.clientWidth || 900);
-  if (dim === "disk") renderDiskSVG(svg, node, W, 230);
-  else renderTreemapSVG(svg, node, W, 430, true);
-
-  panel.querySelector(".panel-table").innerHTML = podTableHTML(node);
-}
-
-function podTableHTML(node) {
-  const dim = state.dimension === "mem" ? "mem" : "cpu";
-  const k = dimKey(dim);
-  const pods = [...node.pods].sort((a, b) => podValue(b, dim, state.metric) - podValue(a, dim, state.metric));
-  const rows = pods.map((p) => {
-    const reqPct = p.hasUsage && p.requests[k] > 0 ? p.usage[k] / p.requests[k] : null;
-    return `<tr>
-      <td class="podname"><span class="sw" style="background:${nsColor(p.namespace)}"></span>${esc(p.name)}</td>
-      <td>${esc(p.namespace)}</td>
-      <td>${fmtValue(dim, p.requests[k])}</td>
-      <td>${p.limits[k] > 0 ? fmtValue(dim, p.limits[k]) : "—"}</td>
-      <td>${p.hasUsage ? fmtValue(dim, p.usage[k]) : "—"}</td>
-      <td class="${reqPct != null && reqPct > 1 ? "hot" : ""}">${reqPct != null ? fmtPct(reqPct) : "—"}</td>
-    </tr>`;
+function tableHTML(node) {
+  const { dim, metric } = state, k = resourceKey(dim);
+  const sorted = [...node.pods].sort((a, b) =>
+    podValue(b, dim, metric) - podValue(a, dim, metric) || a.name.localeCompare(b.name));
+  const rows = state.allPods ? sorted : sorted.slice(0, TABLE_ROWS);
+  const body = rows.map((p) => {
+    const r = useRatio(p, dim);
+    const level = r != null ? `<span class="level">${bar(r, 0, r > 1 ? "crit" : "")}<span>${fmtPct(r)}</span></span>`
+      : `<span class="quiet">${p.requests[k] > 0 ? "Usage unknown" : "No request"}</span>`;
+    return `<tr class="${state.pod === p.uid ? "on" : ""}">
+      <td><button data-key="pod-${esc(p.uid)}" data-pod="${esc(p.uid)}">${esc(p.name)}</button></td>
+      <td>${swatch(p.namespace)}${esc(p.namespace)}</td>
+      <td class="n">${amount(p.requests[k], dim)}</td>
+      <td class="n">${amount(p.limits[k], dim)}</td>
+      <td class="n">${p.hasUsage ? fmtValue(dim, p.usage[k]) : "–"}</td>
+      <td>${level}</td></tr>`;
   }).join("");
-  return `<table class="podtable">
-    <caption>Pods on ${esc(node.name)} — ${dim === "cpu" ? "CPU" : "memory"}</caption>
-    <thead><tr><th>Pod</th><th>Namespace</th><th>Request</th><th>Limit</th><th>Actual</th><th>% of req</th></tr></thead>
-    <tbody>${rows}</tbody>
-  </table>`;
+  const more = sorted.length > TABLE_ROWS
+    ? `<button class="plain" data-key="allpods" data-act="pods">${state.allPods ? "Show fewer pods" : `Show all ${sorted.length} pods`}</button>` : "";
+  return `<table><thead><tr><th>Pod</th><th>Namespace</th><th class="n">Request</th><th class="n">Limit</th><th class="n">Usage</th><th>Usage of request</th></tr></thead><tbody>${body}</tbody></table>${more}`;
 }
 
-// ---------- controls ----------
+const amount = (v, dim) => (v > 0 ? fmtValue(dim, v) : "none");
 
-for (const btn of document.querySelectorAll("[data-dim]"))
-  btn.addEventListener("click", () => {
-    state.dimension = btn.dataset.dim;
-    localStorage.setItem("kshows.dimension", state.dimension);
-    render();
-  });
-for (const btn of document.querySelectorAll("[data-metric]"))
-  btn.addEventListener("click", () => {
-    state.metric = btn.dataset.metric;
-    localStorage.setItem("kshows.metric", state.metric);
-    render();
-  });
+function renderLists(nodes, single, hide) {
+  $("lists").hidden = hide;
+  if (hide) return;
+  const { dim } = state;
+  const over = overRequest(nodes, dim), idle = idleReservations(nodes, dim);
+  const item = (kind) => (e) =>
+    `<li><button data-key="${kind}-${esc(e.pod.uid)}" data-pod="${esc(e.pod.uid)}" aria-pressed="${state.pod === e.pod.uid}">
+      <span class="li-name">${esc(e.pod.name)}</span><span class="li-where">${esc(single ? e.pod.namespace : e.node.name)}</span>
+      <strong class="${kind === "over" ? "alarm" : ""}">${kind === "over" ? fmtPct(e.ratio) : fmtValue(dim, e.idle)}</strong></button></li>`;
+  const list = (title, sub, entries, kind) =>
+    `<section><h2>${title}</h2><p>${sub}</p><ul>${entries.slice(0, LIST_ROWS).map(item(kind)).join("")}</ul></section>`;
+  paint($("lists"),
+    list("Over their request", over.length
+      ? `Using more than they asked for${over.length > LIST_ROWS ? `, top ${LIST_ROWS} of ${over.length}` : ""}.`
+      : "No pod uses more than it asked for.", over, "over") +
+    list("Largest idle reservations", idle.length ? "Requested but not used right now." : "Nothing is reserved without being used.", idle, "idle"));
+}
 
-$("#overlay").addEventListener("click", (e) => {
-  if (e.target === $("#overlay") || e.target.closest(".close")) closeDrill();
+function renderPodBar() {
+  const hit = state.pod && pods.get(state.pod);
+  if (!hit) state.pod = null;
+  const show = !!hit && state.dim !== "disk";
+  $("podbar").hidden = !show;
+  document.body.classList.toggle("has-podbar", show);
+  if (!show) return;
+  const { pod, node } = hit, k = resourceKey(state.dim), r = useRatio(pod, state.dim);
+  const facts = [
+    `Request ${amount(pod.requests[k], state.dim)}`,
+    `Limit ${amount(pod.limits[k], state.dim)}`,
+    pod.hasUsage ? `Usage ${fmtValue(state.dim, pod.usage[k])}` : "Usage unknown",
+  ];
+  paint($("podbar"), `<strong>${esc(pod.name)}</strong><span>${esc(pod.namespace)} on ${esc(node.name)}</span>` +
+    facts.map((f) => `<span>${f}</span>`).join("") + (r != null ? `<b>${fmtPct(r)} of its request</b>` : "") +
+    `<button data-key="close" data-act="close">Close</button>`);
+}
+
+// ---------- interaction ----------
+
+function choose(key, stored, value) {
+  state[key] = value;
+  store.set(stored, value);
+  syncURL();
+  render();
+}
+
+function openNode(name) {
+  state.node = name;
+  state.allPods = false;
+  syncURL(true);
+  render();
+  scrollTo(0, 0);
+  document.querySelector('[data-key="back"]')?.focus();
+}
+
+function closeNode() {
+  const name = state.node;
+  state.node = null;
+  syncURL(true);
+  render();
+  cards.get(name)?.head.querySelector("button")?.focus();
+}
+
+const ACTIONS = {
+  back: closeNode,
+  close() { state.pod = null; render(); },
+  pods() { state.allPods = !state.allPods; render(); },
+  spaces() { state.allSpaces = !state.allSpaces; render(); },
+};
+
+document.addEventListener("click", (e) => {
+  const tile = e.target.closest(".tile");
+  if (tile) {
+    if (pods.has(tile.dataset.uid)) { state.pod = state.pod === tile.dataset.uid ? null : tile.dataset.uid; render(); }
+    else openNode(tile.dataset.node); // the folded tail: show the full list
+    return;
+  }
+  const b = e.target.closest("button");
+  if (!b) return;
+  const d = b.dataset;
+  if (d.dim) choose("dim", "dimension", d.dim);
+  else if (d.metric) choose("metric", "metric", d.metric);
+  else if (b.id === "theme") choose("theme", "theme", THEMES[(THEMES.indexOf(state.theme) + 1) % THEMES.length]);
+  else if (d.ns) { state.ns = state.ns === d.ns ? null : d.ns; state.nsHover = null; render(); }
+  else if (d.nodeOpen) openNode(d.nodeOpen);
+  else if (d.pod) { state.pod = state.pod === d.pod ? null : d.pod; render(); }
+  else if (d.act) ACTIONS[d.act]();
 });
+
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && state.drill) closeDrill();
+  if (e.key !== "Escape") return;
+  if (state.pod) ACTIONS.close();
+  else if (state.node && state.snapshot?.nodes.length > 1) closeNode();
 });
 
-let resizeTimer;
-addEventListener("resize", () => {
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => {
-    renderedMode = ""; // force full rebuild at the new width
-    render();
-  }, 150);
+addEventListener("popstate", () => {
+  const q = fromURL();
+  state.node = q.get("node");
+  state.dim = pick(q.get("dim"), DIMS, state.dim);
+  state.metric = pick(q.get("metric"), METRICS, state.metric);
+  render();
 });
 
-bootstrap();
+// Pointing at a namespace previews the highlight that clicking pins.
+$("spaces").addEventListener("pointerover", (e) => {
+  const ns = e.pointerType === "mouse" ? e.target.closest("[data-ns]")?.dataset.ns ?? null : null;
+  if (ns !== state.nsHover) { state.nsHover = ns; render(); }
+});
+$("spaces").addEventListener("pointerleave", () => {
+  if (state.nsHover) { state.nsHover = null; render(); }
+});
+
+document.addEventListener("pointermove", (e) => {
+  const tip = $("tip");
+  const tile = e.pointerType === "mouse" ? e.target.closest?.(".tile") : null;
+  if (!tile) { tip.hidden = true; return; }
+  const hit = pods.get(tile.dataset.uid);
+  paint(tip, hit ? tipHTML(hit.pod) : "<strong>Smaller pods</strong><p>Open the node to see all of them.</p>");
+  tip.hidden = false;
+  const r = tip.getBoundingClientRect(), pad = 14;
+  const x = e.clientX + pad + r.width > innerWidth - 8 ? e.clientX - r.width - pad : e.clientX + pad;
+  const y = e.clientY + pad + r.height > innerHeight - 8 ? e.clientY - r.height - pad : e.clientY + pad;
+  tip.style.transform = `translate(${Math.max(8, x)}px, ${Math.max(8, y)}px)`;
+});
+
+function tipHTML(pod) {
+  const { dim } = state, k = resourceKey(dim), r = useRatio(pod, dim);
+  const rows = [["Request", amount(pod.requests[k], dim)], ["Limit", amount(pod.limits[k], dim)]];
+  if (pod.hasUsage) rows.push(["Usage", fmtValue(dim, pod.usage[k])]);
+  if (r != null) rows.push(["Of request", fmtPct(r)]);
+  return `<strong>${esc(pod.name)}</strong><p>${swatch(pod.namespace)}${esc(pod.namespace)}</p>` +
+    `<dl>${rows.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join("")}</dl>`;
+}
+
+// Blocks are laid out in pixels, so a width change needs a new layout.
+let width = 0;
+new ResizeObserver(([entry]) => {
+  const w = Math.round(entry.contentRect.width);
+  if (w === width) return;
+  width = w;
+  requestAnimationFrame(render);
+}).observe($("main"));
+
+// ---------- data ----------
+
+function apply(snapshot) {
+  state.snapshot = snapshot;
+  state.lastEventAt = Date.now();
+  slots.seed(snapshot.nodes);
+  pods.clear();
+  for (const node of snapshot.nodes) for (const pod of node.pods) pods.set(pod.uid, { pod, node });
+  render();
+}
+
+async function poll() {
+  try {
+    const res = await fetch("/api/v1/snapshot");
+    if (res.ok) apply(await res.json());
+  } catch { /* the stream or the next poll will retry */ }
+}
+
+renderTheme();
+poll();
+const stream = new EventSource("/api/v1/stream");
+stream.addEventListener("snapshot", (e) => apply(JSON.parse(e.data)));
+stream.onerror = renderStatus;
+setInterval(() => {
+  renderStatus();
+  if (Date.now() - state.lastEventAt > STALE_MS) poll();
+}, 10000);
