@@ -5,7 +5,8 @@ export function fmtCPU(millis) {
   if (millis == null) return "—";
   if (millis < 1000) return `${Math.round(millis)}m`;
   const cores = millis / 1000;
-  return `${cores >= 10 ? Math.round(cores) : cores.toFixed(1)} cores`;
+  const n = cores >= 10 ? String(Math.round(cores)) : cores.toFixed(1).replace(/\.0$/, "");
+  return `${n} ${n === "1" ? "core" : "cores"}`;
 }
 
 const BYTE_STEPS = [

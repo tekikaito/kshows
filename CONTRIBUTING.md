@@ -35,7 +35,7 @@ kubeconfig with your own RBAC.
 ## Before you open a PR
 
 ```sh
-make test     # Go tests (race-enabled) + treemap layout tests
+make test     # Go tests (race-enabled) + UI layout, figures and contrast tests
 make lint     # golangci-lint if installed, go vet otherwise
 ```
 

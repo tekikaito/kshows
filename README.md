@@ -12,7 +12,7 @@ sized by what they actually consume — not just what they asked for. One
 glance tells you which nodes are full, which are idling, where the slack
 hides, and which pod is about to blow past its reservation.
 
-![The ACTUAL view: pods packed per node, usage as solid fill inside dashed request outlines](docs/view-actual.png)
+![The Usage view: pods packed per node, each block filled to the level it uses, with worklists beside them](docs/view-actual.png)
 
 ---
 
@@ -29,7 +29,7 @@ and disk* on any conformant cluster. kshows is that tool.
 
 |  | kshows |
 |---|---|
-| **Requests *and* actual usage** | Both, in one block — the dashed outline is the reservation, the solid fill is reality. The gap between them is your money. |
+| **Requests *and* actual usage** | Both, in one block — the block is the reservation, the level inside it is reality. The gap above the level is your money. |
 | **Disk as a first-class dimension** | Node-level used-vs-free with warning thresholds, straight from the kubelet. Nobody else draws disk spatially. |
 | **Cloud-agnostic** | Pure Kubernetes APIs. on-prem, bare-metal, k3s, GKE, EKS, AKS — if it's conformant, it works. |
 | **Read-only, forever** | The ClusterRole contains zero write verbs. There is no write code path to audit, because there isn't one. |
@@ -37,17 +37,18 @@ and disk* on any conformant cluster. kshows is that tool.
 
 ## The signature view
 
-Toggle to **ACTUAL** and every pod block becomes two encodings at once:
+In the **Usage** view every pod is a container on its node:
 
-- **dashed outline** — what the pod *requested* (its reservation)
-- **solid fill** — what it's *using right now*, anchored bottom-left so
-  blocks read like filling containers
-- **amber flag** — pods bursting past their request (your OOM-kill and
-  eviction candidates)
+- **size of the block** — what the pod *requested* (its reservation)
+- **level inside it** — what it's *using right now*
+- **marker with a percentage** — pods bursting past their request (your
+  OOM-kill and eviction candidates)
+- **dashed outline** — pods that requested nothing, sized by their usage
 - **hatched region** — genuinely unallocated space on the node
 
-Over-provisioned teams show up as big dashed boxes with tiny fills.
-Under-provisioned ones show up amber. Both are visible from across the room.
+Nodes are drawn in proportion to their capacity. Two lists beside them name
+the pods worth a look: those over their request, and the largest reservations
+nobody is using. kshows follows your system's light or dark setting.
 
 ## More than one honest answer
 
@@ -56,20 +57,21 @@ one silently are lying to you. kshows makes the choice explicit:
 
 | Toggle | Blocks sized by | What it tells you |
 |---|---|---|
-| **REQUESTS** | scheduler reservations | what the scheduler believes |
-| **LIMITS** | declared ceilings | worst-case commitment (`over ×N` badges when a node is overcommitted) |
-| **ACTUAL** | live usage vs. request | the truth, and the gap |
+| **Requests** | scheduler reservations | what the scheduler believes |
+| **Limits** | declared ceilings | worst-case commitment (`1.4× overcommitted` when a node is) |
+| **Usage** | live usage vs. request | the truth, and the gap |
 
-![The LIMITS view: overcommit is normal — and visible](docs/view-limits.png)
+![The Limits view: overcommit is normal — and visible](docs/view-limits.png)
 
 Disk gets its own dimension — node-level fill with 75% / 90% thresholds:
 
-![The DISK view: used-vs-free per node with warning states](docs/view-disk.png)
+![The Disk view: used-vs-free per node with warning states](docs/view-disk.png)
 
-Click any node to drill in: a full-size treemap plus a sortable pod table
-with request, limit, actual, and %-of-request per pod.
+Click a node's name to open it: a full-size view plus a table with request,
+limit, usage and usage of request per pod. With a single node, kshows opens
+there directly.
 
-![Drill-in: one node, every pod, every number](docs/view-drill.png)
+![One node in the dark theme: every pod, every number](docs/view-drill.png)
 
 ## Quickstart
 
@@ -113,7 +115,7 @@ go build -o bin/kshows ./cmd/kshows
 
 Live updates stream over SSE every 15s; blocks are keyed by pod UID, so
 changes animate instead of flickering. Views are shareable URLs:
-`/?dim=mem&metric=actual&node=worker-3`.
+`/?dim=mem&metric=actual&node=worker-3`, plus `&theme=dark` for a wall monitor.
 
 ## Installing with Helm
 
@@ -173,7 +175,7 @@ kshows probes what your cluster can provide and never fakes the rest:
 
 | Missing | What you get instead |
 |---|---|
-| Metrics Server | requests/limits view + a banner; ACTUAL is disabled, never zeroed |
+| Metrics Server | requests/limits view + a banner; Usage is disabled, never zeroed |
 | `nodes/stats` and `nodes/proxy` access | disk shows capacity-only with a note |
 | Permission withheld but not switched off | the same view; kshows asks again every 10 minutes, so a later grant is picked up without a restart |
 | Cluster-wide read (local mode) | whatever your own RBAC can see |
@@ -247,15 +249,15 @@ test that enforces it.
 
 ```sh
 make build      # binary at bin/kshows
-make test       # Go tests + treemap layout math tests
+make test       # Go tests + UI layout, figures and contrast tests
 make run-mock   # hack on the UI against simulated data
 make image      # distroless container image
 ```
 
-Frontend is plain ES modules + SVG (no framework, no build step), embedded
-into the binary. The squarified-treemap layout is pure math behind a
-renderer-agnostic interface — a Canvas renderer for thousand-node clusters
-can drop in without touching layout or data code.
+Frontend is plain ES modules (no framework, no build step), embedded into the
+binary. `treemap.js` is the layout math, `view.js` what the numbers mean,
+`pack.js` draws one node into any element, and `app.js` is the page around it,
+so the drawing can be reused or replaced on its own.
 
 ## Scope (v1)
 
