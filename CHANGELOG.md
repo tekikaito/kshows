@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2027-01-01
+
 ### Changed
 
 - **Local mode listens on loopback by default.** Without `--listen`, kshows
@@ -30,8 +32,10 @@ All notable changes to this project are documented here. The format follows
   `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`. `/api/*` is
   `Cache-Control: no-store`, and `/api/v1/snapshot` says
   `Vary: Accept-Encoding`.
-- Built with Go 1.26.9 (standard-library fixes in crypto/tls, crypto/x509,
-  net/http and encoding/asn1 since 1.26.5) and golang.org/x/net v0.60.0.
+- Built with Go 1.27.5 and golang.org/x/net v0.65.0. The 0.5.0 image used Go
+  1.26.5 and its download binaries Go 1.26.0, both with known vulnerabilities
+  in the standard library that kshows' code reaches. Binaries and image now use
+  the same Go version, and CI checks for known vulnerabilities every week.
 
 ## [0.5.0] - 2027-01-01
 
@@ -171,7 +175,8 @@ First release. Live, read-only, point-in-time capacity visualization.
 - **Deployment manifests** with a strictly read-only ClusterRole, a hardened
   non-root pod spec, and a distroless multi-arch container image.
 
-[Unreleased]: https://github.com/tekikaito/kshows/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/tekikaito/kshows/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/tekikaito/kshows/releases/tag/v0.5.1
 [0.5.0]: https://github.com/tekikaito/kshows/releases/tag/v0.5.0
 [0.4.0]: https://github.com/tekikaito/kshows/releases/tag/v0.4.0
 [0.3.0]: https://github.com/tekikaito/kshows/releases/tag/v0.3.0
