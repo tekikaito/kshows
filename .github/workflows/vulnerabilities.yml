@@ -1,0 +1,39 @@
+name: Vulnerabilities
+
+# Advisories appear without anyone pushing a commit, so this also runs on a
+# schedule. A failing run means kshows calls code with a known vulnerability.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      # Release binaries are built with go.mod's toolchain, the image with the
+      # Dockerfile's. Dependabot only bumps the latter, so catch them drifting.
+      - name: go.mod and Dockerfile use the same Go version
+        run: |
+          set -euo pipefail
+          mod=$(sed -n 's/^toolchain go//p' go.mod)
+          img=$(sed -n 's/^FROM .*golang:\([0-9.]*\).*/\1/p' Dockerfile)
+          echo "go.mod: $mod, Dockerfile: $img, running: $(go env GOVERSION)"
+          if [ "$mod" != "$img" ]; then
+            echo "::error::go.mod toolchain is $mod but the Dockerfile uses $img; set both to the same version"
+            exit 1
+          fi
+          test "$(go env GOVERSION)" = "go$mod"
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
